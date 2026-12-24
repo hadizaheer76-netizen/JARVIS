@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0f1420">
+<title>Jarvis</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="app">
+<header>
+  <div id="ring" class="ring idle" aria-hidden="true"></div>
+  <h1>Jarvis</h1>
+  <span id="state" class="state">Ready</span>
+  <form method="post" action="/logout"><button class="quiet" type="submit">Sign out</button></form>
+</header>
+<main id="log" aria-live="polite">
+  <p class="empty">Ask Jarvis anything. It will only answer when you speak first.</p>
+</main>
+<form id="composer">
+  <input id="msg" type="text" placeholder="Message Jarvis" autocomplete="off" maxlength="4000" required>
+  <button type="submit">Send</button>
+</form>
+<script src="/chat.js"></script>
+</body>
+</html>
