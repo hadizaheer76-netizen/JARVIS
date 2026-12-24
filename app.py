@@ -124,4 +124,4 @@ def chat():
     if not text:
         return jsonify(error="Empty message."), 400
     # Stage 3 connects the Claude API here.
-    return jsonify(reply="Jarvis is online, but the brain is not connected yet. I received: " + text)
+    return jsonify(reply="Cyprus is online, but the brain is not connected yet. I received: " + text)
