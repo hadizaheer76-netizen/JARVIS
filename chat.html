@@ -19,6 +19,7 @@
     <option value="ice">Ice</option>
     <option value="violet">Violet</option>
   </select>
+  <button id="voice" class="quiet" type="button" aria-pressed="true">Voice: On</button>
   <button id="motion" class="quiet" type="button" aria-pressed="false">Pause motion</button>
   <form method="post" action="/logout"><button class="quiet" type="submit">Sign out</button></form>
 </header>
@@ -33,10 +34,12 @@
     <main id="log" aria-live="polite"><p class="empty">Ask Cyprus anything.</p></main>
     <form id="composer" class="panel">
       <input id="msg" type="text" placeholder="Message Cyprus  (press / to focus)" autocomplete="off" maxlength="4000" required>
+      <button id="mic" class="cut" type="button" aria-pressed="false" aria-label="Speak">Mic</button>
       <button class="cut" type="submit">Send</button>
     </form>
   </section>
 </div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script src="/chat.js"></script>
 </body>
 </html>

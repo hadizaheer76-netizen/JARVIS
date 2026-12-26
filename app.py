@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import uuid
@@ -11,7 +12,7 @@ from argon2.exceptions import VerifyMismatchError
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from flask import Flask, jsonify, redirect, request, send_from_directory, session
+from flask import Flask, Response, jsonify, redirect, request, send_from_directory, session, stream_with_context
 from psycopg.types.json import Jsonb
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -115,13 +116,13 @@ def logged_in():
 @app.after_request
 def secure(resp):
     resp.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self'; "
         "img-src 'self' data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
     )
     resp.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["Permissions-Policy"] = "camera=(), geolocation=()"
+    resp.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(self)"
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -183,12 +184,36 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 SYSTEM = (
     "You are Cyprus, a private personal AI assistant for its owner. "
-    "Be clear, direct and concise. If you are unsure, say so instead of guessing."
+    "Be clear, direct and concise, and keep answers short unless asked for detail. "
+    "If you are unsure, say so instead of guessing."
 )
 
 
-def think(history):
-    """history: list of (role, text) ending with the newest user message."""
+class BrainError(Exception):
+    pass
+
+
+def _fail(r):
+    try:
+        err = r.json().get("error", {})
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+    except Exception:
+        msg = r.text[:120]
+    raise BrainError(f"{PROVIDER} error {r.status_code}: {(msg or '')[:200]}")
+
+
+def _sse(r):
+    r.encoding = "utf-8"
+    for line in r.iter_lines(decode_unicode=True):
+        if line and line.startswith("data:"):
+            try:
+                yield json.loads(line[5:])
+            except ValueError:
+                continue
+
+
+def think_stream(history):
+    """Yield the reply in small pieces as the model writes it."""
     if PROVIDER == "claude":
         r = requests.post(
             "https://api.anthropic.com/v1/messages",
@@ -200,27 +225,40 @@ def think(history):
             json={
                 "model": CLAUDE_MODEL,
                 "max_tokens": 1024,
+                "stream": True,
                 "system": SYSTEM,
                 "messages": [{"role": ro, "content": t} for ro, t in history],
             },
-            timeout=60,
+            stream=True,
+            timeout=(5, 60),
         )
-        r.raise_for_status()
-        return "".join(b.get("text", "") for b in r.json()["content"] if b.get("type") == "text")
+        if r.status_code != 200:
+            _fail(r)
+        for ev in _sse(r):
+            d = ev.get("delta") or {}
+            if ev.get("type") == "content_block_delta" and d.get("type") == "text_delta":
+                yield d.get("text", "")
+        return
     r = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:streamGenerateContent?alt=sse",
         headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
         json={
             "systemInstruction": {"parts": [{"text": SYSTEM}]},
             "contents": [
                 {"role": "user" if ro == "user" else "model", "parts": [{"text": t}]} for ro, t in history
             ],
+            "generationConfig": {"maxOutputTokens": 1024},
         },
-        timeout=60,
+        stream=True,
+        timeout=(5, 60),
     )
-    r.raise_for_status()
-    parts = r.json()["candidates"][0]["content"]["parts"]
-    return "".join(p.get("text", "") for p in parts)
+    if r.status_code != 200:
+        _fail(r)
+    for ev in _sse(r):
+        for cand in ev.get("candidates", []):
+            for p in (cand.get("content") or {}).get("parts", []):
+                if p.get("text") and not p.get("thought"):
+                    yield p["text"]
 
 
 # ------------------------------------------------------------------- chat
@@ -244,46 +282,69 @@ def chat():
             with db() as conn:
                 rows = conn.execute(
                     "SELECT role, content_enc, nonce FROM messages WHERE conversation_id = %s "
-                    "ORDER BY id DESC LIMIT 20",
+                    "ORDER BY id DESC LIMIT 12",
                     (cid,),
                 ).fetchall()
             history = [(r, unseal(c, n, "message:" + cid)) for r, c, n in reversed(rows)]
         except Exception:
             app.logger.exception("loading context failed")
     history.append(("user", text))
-    try:
-        reply = think(history).strip() or "I have no answer for that."
-    except Exception as exc:
-        status = getattr(getattr(exc, "response", None), "status_code", "")
-        app.logger.warning("brain failed: %s %s", type(exc).__name__, status)
-        audit("admin", "brain", {"provider": PROVIDER, "error": type(exc).__name__, "status": status}, "error")
-        return jsonify(error="The brain could not answer. Check the API key and model name in Render."), 502
 
-    try:
-        with db() as conn:
-            if cid is None:
-                title_ct, title_nonce = seal(text[:60], "title")
-                cid = str(
+    def line(obj):
+        return json.dumps(obj) + "\n"
+
+    def run():
+        nonlocal cid
+        reply = ""
+        try:
+            for piece in think_stream(history):
+                reply += piece
+                yield line({"t": piece})
+        except Exception as exc:
+            name = type(exc).__name__
+            if isinstance(exc, BrainError):
+                msg = str(exc)
+            elif "Timeout" in name:
+                msg = "The brain took too long to answer. Try again."
+            else:
+                msg = "The brain could not answer. Check the API key and model name in Render."
+            app.logger.warning("brain failed: %s", name)
+            audit("admin", "brain", {"provider": PROVIDER, "error": name}, "error")
+            yield line({"error": msg})
+            return
+        reply = reply.strip() or "I have no answer for that."
+        try:
+            with db() as conn:
+                if cid is None:
+                    title_ct, title_nonce = seal(text[:60], "title")
+                    cid = str(
+                        conn.execute(
+                            "INSERT INTO conversations (title_enc, title_nonce) VALUES (%s, %s) RETURNING id",
+                            (title_ct, title_nonce),
+                        ).fetchone()[0]
+                    )
+                elif not conn.execute("SELECT 1 FROM conversations WHERE id = %s", (cid,)).fetchone():
+                    yield line({"error": "That chat was deleted. Start a new chat."})
+                    return
+                for role, content in (("user", text), ("assistant", reply)):
+                    ct, nonce = seal(content, "message:" + cid)
                     conn.execute(
-                        "INSERT INTO conversations (title_enc, title_nonce) VALUES (%s, %s) RETURNING id",
-                        (title_ct, title_nonce),
-                    ).fetchone()[0]
-                )
-            elif not conn.execute("SELECT 1 FROM conversations WHERE id = %s", (cid,)).fetchone():
-                return jsonify(error="Conversation not found."), 404
-            for role, content in (("user", text), ("assistant", reply)):
-                ct, nonce = seal(content, "message:" + cid)
-                conn.execute(
-                    "INSERT INTO messages (conversation_id, role, content_enc, nonce) VALUES (%s, %s, %s, %s)",
-                    (cid, role, ct, nonce),
-                )
-            conn.execute("UPDATE conversations SET updated_at = now() WHERE id = %s", (cid,))
-    except Exception:
-        app.logger.exception("saving chat failed")
-        return jsonify(error="Memory is unavailable right now. Try again in a moment."), 503
+                        "INSERT INTO messages (conversation_id, role, content_enc, nonce) VALUES (%s, %s, %s, %s)",
+                        (cid, role, ct, nonce),
+                    )
+                conn.execute("UPDATE conversations SET updated_at = now() WHERE id = %s", (cid,))
+        except Exception:
+            app.logger.exception("saving chat failed")
+            yield line({"error": "Reply shown, but memory is unavailable so it was not saved."})
+            return
+        audit("admin", "chat", {"conversation": cid}, "ok")
+        yield line({"done": True, "conversation_id": cid, "reply": reply})
 
-    audit("admin", "chat", {"conversation": cid}, "ok")
-    return jsonify(reply=reply, conversation_id=cid)
+    return Response(
+        stream_with_context(run()),
+        mimetype="application/x-ndjson",
+        headers={"X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/history")
