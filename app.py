@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import contextmanager
 
 import psycopg
+import requests
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from cryptography.hazmat.primitives import hashes
@@ -175,6 +176,53 @@ def logout():
     return redirect("/login")
 
 
+# ------------------------------------------------------------------ brain
+# BRAIN_PROVIDER = "gemini" (free, not private) or "claude" (paid, private by default).
+PROVIDER = os.environ.get("BRAIN_PROVIDER", "gemini").lower()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
+SYSTEM = (
+    "You are Cyprus, a private personal AI assistant for its owner. "
+    "Be clear, direct and concise. If you are unsure, say so instead of guessing."
+)
+
+
+def think(history):
+    """history: list of (role, text) ending with the newest user message."""
+    if PROVIDER == "claude":
+        r = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": os.environ["ANTHROPIC_API_KEY"],
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": CLAUDE_MODEL,
+                "max_tokens": 1024,
+                "system": SYSTEM,
+                "messages": [{"role": ro, "content": t} for ro, t in history],
+            },
+            timeout=60,
+        )
+        r.raise_for_status()
+        return "".join(b.get("text", "") for b in r.json()["content"] if b.get("type") == "text")
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+        json={
+            "systemInstruction": {"parts": [{"text": SYSTEM}]},
+            "contents": [
+                {"role": "user" if ro == "user" else "model", "parts": [{"text": t}]} for ro, t in history
+            ],
+        },
+        timeout=60,
+    )
+    r.raise_for_status()
+    parts = r.json()["candidates"][0]["content"]["parts"]
+    return "".join(p.get("text", "") for p in parts)
+
+
 # ------------------------------------------------------------------- chat
 @app.post("/api/chat")
 def chat():
@@ -190,8 +238,26 @@ def chat():
         if cid is None:
             return jsonify(error="Bad conversation."), 400
 
-    # Stage 3 connects the Claude API here.
-    reply = "Cyprus is online, but the brain is not connected yet. I received: " + text
+    history = []
+    if cid:
+        try:
+            with db() as conn:
+                rows = conn.execute(
+                    "SELECT role, content_enc, nonce FROM messages WHERE conversation_id = %s "
+                    "ORDER BY id DESC LIMIT 20",
+                    (cid,),
+                ).fetchall()
+            history = [(r, unseal(c, n, "message:" + cid)) for r, c, n in reversed(rows)]
+        except Exception:
+            app.logger.exception("loading context failed")
+    history.append(("user", text))
+    try:
+        reply = think(history).strip() or "I have no answer for that."
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", "")
+        app.logger.warning("brain failed: %s %s", type(exc).__name__, status)
+        audit("admin", "brain", {"provider": PROVIDER, "error": type(exc).__name__, "status": status}, "error")
+        return jsonify(error="The brain could not answer. Check the API key and model name in Render."), 502
 
     try:
         with db() as conn:
@@ -264,3 +330,27 @@ def conversations():
         app.logger.exception("listing conversations failed")
         return jsonify(error="Memory is unavailable right now."), 503
     return jsonify(conversations=items)
+
+
+@app.get("/api/status")
+def status():
+    if not logged_in():
+        return jsonify(error="Not signed in."), 401
+    return jsonify(provider=PROVIDER, private_safe=PROVIDER == "claude")
+
+
+@app.delete("/api/conversations/<cid>")
+def delete_conversation(cid):
+    if not logged_in():
+        return jsonify(error="Not signed in."), 401
+    cid = valid_uuid(cid)
+    if cid is None:
+        return jsonify(error="Bad conversation."), 400
+    try:
+        with db() as conn:
+            conn.execute("DELETE FROM conversations WHERE id = %s", (cid,))
+    except Exception:
+        app.logger.exception("delete failed")
+        return jsonify(error="Memory is unavailable right now."), 503
+    audit("admin", "delete_conversation", {"conversation": cid}, "ok")
+    return "", 204

@@ -4,25 +4,39 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
-<meta name="theme-color" content="#0f1420">
 <title>Cyprus</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body class="app">
+<a class="skip" href="#msg">Skip to message box</a>
 <header>
-  <div id="ring" class="ring idle" aria-hidden="true"></div>
+  <button id="menu" class="quiet" type="button" aria-label="Chat history" aria-expanded="false" aria-controls="side">Chats</button>
   <h1>Cyprus</h1>
   <span id="state" class="state">Ready</span>
-  <button id="new" class="quiet" type="button">New chat</button>
+  <select id="theme" aria-label="Theme">
+    <option value="cyan">Cyan</option>
+    <option value="ember">Ember</option>
+    <option value="ice">Ice</option>
+    <option value="violet">Violet</option>
+  </select>
+  <button id="motion" class="quiet" type="button" aria-pressed="false">Pause motion</button>
   <form method="post" action="/logout"><button class="quiet" type="submit">Sign out</button></form>
 </header>
-<main id="log" aria-live="polite">
-  <p class="empty">Ask Cyprus anything.</p>
-</main>
-<form id="composer">
-  <input id="msg" type="text" placeholder="Message Cyprus" autocomplete="off" maxlength="4000" required>
-  <button type="submit">Send</button>
-</form>
+<div class="shell">
+  <nav id="side" aria-label="Chat history">
+    <button id="new" class="cut" type="button">+ New chat</button>
+    <ul id="list"></ul>
+  </nav>
+  <section class="stage">
+    <canvas id="core" aria-hidden="true"></canvas>
+    <p id="banner" class="banner" hidden></p>
+    <main id="log" aria-live="polite"><p class="empty">Ask Cyprus anything.</p></main>
+    <form id="composer" class="panel">
+      <input id="msg" type="text" placeholder="Message Cyprus  (press / to focus)" autocomplete="off" maxlength="4000" required>
+      <button class="cut" type="submit">Send</button>
+    </form>
+  </section>
+</div>
 <script src="/chat.js"></script>
 </body>
 </html>
