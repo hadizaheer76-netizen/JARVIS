@@ -252,7 +252,12 @@ def gemini_models():
 
 def gemini_stream(history):
     last = None
-    for name in gemini_models()[:3]:
+    queue, tried = list(gemini_models()[:3]), []
+    while queue and len(tried) < 4:
+        name = queue.pop(0)
+        if name in tried:
+            continue
+        tried.append(name)
         started = False
         try:
             r = requests.post(
@@ -268,6 +273,13 @@ def gemini_stream(history):
                 stream=True,
                 timeout=(5, 20),
             )
+            if r.status_code == 404:
+                # Retired for new accounts: follow Google's own suggestion if it gives one.
+                hint = re.search(r"use models/([\w.\-]+)", r.text)
+                if hint and hint.group(1) not in tried:
+                    queue.insert(0, hint.group(1))
+                last = BrainError(f"gemini error 404 on {name}")
+                continue
             if r.status_code in (429, 500, 502, 503, 504):
                 last = BrainError(f"gemini error {r.status_code} on {name}")
                 continue
@@ -277,6 +289,9 @@ def gemini_stream(history):
                 for cand in ev.get("candidates", []):
                     for p in (cand.get("content") or {}).get("parts", []):
                         if p.get("text") and not p.get("thought"):
+                            if not started:
+                                # remember the model that works so the next reply goes straight to it
+                                _mcache["names"] = [name] + [n for n in _mcache["names"] if n != name]
                             started = True
                             yield p["text"]
             return
