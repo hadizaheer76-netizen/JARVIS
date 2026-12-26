@@ -1,13 +1,17 @@
 const $ = (id) => document.getElementById(id);
 const log = $("log"), form = $("composer"), input = $("msg"), stateEl = $("state"), side = $("side"),
   list = $("list"), core = $("core"), banner = $("banner"), themeSel = $("theme"), motionBtn = $("motion"),
-  voiceBtn = $("voice"), micBtn = $("mic");
+  voiceBtn = $("voice"), micBtn = $("mic"), chips = document.querySelectorAll("#chips span");
 let convId = null, mode = "idle", paused = false, glow = "95,212,255", pulse = 0, t = 0;
 const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const synth = window.speechSynthesis || null;
 
 function buzz(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) { /* not supported */ } }
-function setState(m, label) { mode = m; stateEl.textContent = label; if (reduce) frame(); }
+function setState(m, label) {
+  mode = m; stateEl.textContent = label;
+  chips.forEach((c) => c.classList.toggle("on", c.dataset.m === m));
+  if (reduce) frame();
+}
 function settle() { if (!(synth && (synth.speaking || synth.pending))) setState("idle", "Ready"); }
 
 /* ---------- themes ---------- */
@@ -25,7 +29,7 @@ motionBtn.addEventListener("click", () => {
   motionBtn.textContent = paused ? "Resume motion" : "Pause motion";
 });
 
-/* ---------- 3D core (Three.js) ---------- */
+/* ---------- 3D core (Three.js): a living network of dots and stars ---------- */
 let three = null;
 function initThree() {
   if (!window.THREE) return;
@@ -36,49 +40,76 @@ function initThree() {
     const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     const scene = new THREE.Scene();
-    const cam = new THREE.PerspectiveCamera(40, 1, 0.1, 50);
-    cam.position.z = 6.2;
+    const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 50);
+    cam.position.z = 4.4;
     const group = new THREE.Group(); scene.add(group);
 
-    const heart = new THREE.Mesh(
-      new THREE.SphereGeometry(0.85, 48, 48),
-      new THREE.MeshPhysicalMaterial({ color: 0x111827, roughness: 0.08, metalness: 0.3, clearcoat: 1, clearcoatRoughness: 0.05, emissive: 0xffffff, emissiveIntensity: 0.7 })
-    );
-    group.add(heart);
-    const chrome = new THREE.MeshStandardMaterial({ color: 0xdfe8f5, metalness: 1, roughness: 0.18 });
-    const rings = [1.5, 1.9, 2.3].map((r, i) => {
-      const m = new THREE.Mesh(new THREE.TorusGeometry(r, 0.045, 24, 180), chrome);
-      m.rotation.set(i * 1.0, i * 0.6, 0); group.add(m); return m;
-    });
-    const N = 520, pos = new Float32Array(N * 3);
+    const N = 520, base = new Float32Array(N * 3), pos = new Float32Array(N * 3), col = new Float32Array(N * 3);
+    const rad = new Float32Array(N), seed = new Float32Array(N);
     for (let i = 0; i < N; i++) {
-      const u = Math.random() * 2 - 1, a = Math.random() * 6.2832, s = Math.sqrt(1 - u * u), r = 2.6 + Math.random() * 0.8;
-      pos.set([s * Math.cos(a) * r, u * r, s * Math.sin(a) * r], i * 3);
+      const u = Math.random() * 2 - 1, a = Math.random() * 6.2832, s = Math.sqrt(1 - u * u);
+      base.set([s * Math.cos(a), u, s * Math.sin(a)], i * 3);
+      rad[i] = 0.35 + 0.65 * Math.cbrt(Math.random()); seed[i] = Math.random() * 6.2832;
     }
-    const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    const dust = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.04, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false }));
-    group.add(dust);
-    scene.add(new THREE.AmbientLight(0xffffff, 0.45));
-    const key = new THREE.PointLight(0xffffff, 2.2, 30); key.position.set(3, 3, 5); scene.add(key);
-    const rim = new THREE.PointLight(0xffffff, 1.6, 30); rim.position.set(-4, -2, 3); scene.add(rim);
+    const pairs = [];
+    for (let i = 0; i < N; i++) {
+      const d = [];
+      for (let j = 0; j < N; j++) {
+        if (j === i) continue;
+        const dx = base[i * 3] * rad[i] - base[j * 3] * rad[j], dy = base[i * 3 + 1] * rad[i] - base[j * 3 + 1] * rad[j], dz = base[i * 3 + 2] * rad[i] - base[j * 3 + 2] * rad[j];
+        d.push([dx * dx + dy * dy + dz * dz, j]);
+      }
+      d.sort((p, q) => p[0] - q[0]);
+      for (let k = 0; k < 2; k++) if (d[k][0] < 0.08) pairs.push(i, d[k][1]);
+    }
+    const lpos = new Float32Array(pairs.length * 3);
 
+    const tex = document.createElement("canvas"); tex.width = tex.height = 64;
+    const tx = tex.getContext("2d"), grad = tx.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, "rgba(255,255,255,1)"); grad.addColorStop(0.35, "rgba(255,255,255,.55)"); grad.addColorStop(1, "rgba(255,255,255,0)");
+    tx.fillStyle = grad; tx.fillRect(0, 0, 64, 64);
+
+    const pg = new THREE.BufferGeometry();
+    pg.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    pg.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    const dots = new THREE.Points(pg, new THREE.PointsMaterial({ size: 0.09, map: new THREE.CanvasTexture(tex), vertexColors: true, transparent: true, depthWrite: false, sizeAttenuation: true }));
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute("position", new THREE.BufferAttribute(lpos, 3));
+    const lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ transparent: true, opacity: 0.2, depthWrite: false }));
+    group.add(lines, dots);
+
+    const c = new THREE.Color(), red = new THREE.Color(1, 0.35, 0.35);
     function recolor() {
-      const c = new THREE.Color(`rgb(${glow})`);
-      heart.material.emissive.copy(c); key.color.copy(c); rim.color.copy(c); dust.material.color.copy(c);
+      c.set(`rgb(${glow})`);
+      const light = document.documentElement.dataset.theme === "ice";
+      const blend = light ? THREE.NormalBlending : THREE.AdditiveBlending;
+      dots.material.blending = lines.material.blending = blend;
+      lines.material.color.copy(c); dots.material.needsUpdate = lines.material.needsUpdate = true;
     }
-    function resize() {
-      const w = canvas.clientWidth; if (!w) return;
-      renderer.setSize(w, w, false);
-    }
+    function resize() { const w = canvas.clientWidth; if (w) renderer.setSize(w, w, false); }
     function step() {
-      const sp = { idle: 0.004, listening: 0.012, busy: 0.028, speaking: 0.012 }[mode] || 0.004;
-      group.rotation.y += sp; dust.rotation.y -= sp * 0.6;
-      rings.forEach((r, i) => { r.rotation.x += sp * (1.6 + i * 0.5); r.rotation.y -= sp * (1 + i * 0.4); });
-      const wave = mode === "speaking" ? 0.07 * Math.sin(t * 14) + 0.16 * pulse
-        : mode === "busy" ? 0.05 * Math.sin(t * 6) : mode === "listening" ? 0.04 * Math.sin(t * 3) : 0.02 * Math.sin(t * 1.5);
-      heart.scale.setScalar(1 + wave);
-      heart.material.emissiveIntensity = 0.55 + (mode === "speaking" ? 0.5 * Math.abs(Math.sin(t * 10)) + pulse : mode === "busy" ? 0.35 + 0.3 * Math.sin(t * 6) : 0);
-      rings.forEach((r) => r.scale.setScalar(1 + (mode === "speaking" ? 0.04 * Math.sin(t * 9) + 0.1 * pulse : 0)));
+      const sp = { idle: 0.0035, listening: 0.006, busy: 0.02, speaking: 0.009, error: 0.002 }[mode] || 0.0035;
+      group.rotation.y += sp; group.rotation.x = 0.25 * Math.sin(t * 0.2);
+      const speaking = mode === "speaking", busy = mode === "busy", listen = mode === "listening", err = mode === "error";
+      const tint = err ? red : c;
+      for (let i = 0; i < N; i++) {
+        const r0 = rad[i];
+        let f = (listen ? 0.86 : 1) * (1 + 0.025 * Math.sin(t * 1.2 + seed[i]));
+        if (speaking) f += (0.05 + 0.14 * pulse) * Math.sin(r0 * 9 - t * 9 + seed[i] * 0.3);
+        else if (busy) f += 0.05 * Math.sin(t * 7 + seed[i] * 3);
+        else if (listen) f += 0.035 * Math.sin(r0 * 10 + t * 5);
+        else if (err) f += 0.04 * Math.sin(t * 25 + seed[i] * 5);
+        const r = r0 * f * 1.15;
+        pos[i * 3] = base[i * 3] * r; pos[i * 3 + 1] = base[i * 3 + 1] * r; pos[i * 3 + 2] = base[i * 3 + 2] * r;
+        const b = busy ? 0.5 + 0.5 * Math.max(0, Math.sin(base[i * 3 + 1] * 4 - t * 5))
+          : speaking ? 0.55 + 0.45 * pulse : 0.45 + 0.25 * Math.sin(t * 2 + seed[i] * 4);
+        col[i * 3] = tint.r * b; col[i * 3 + 1] = tint.g * b; col[i * 3 + 2] = tint.b * b;
+      }
+      for (let k = 0; k < pairs.length; k++) {
+        const p = pairs[k] * 3; lpos[k * 3] = pos[p]; lpos[k * 3 + 1] = pos[p + 1]; lpos[k * 3 + 2] = pos[p + 2];
+      }
+      pg.attributes.position.needsUpdate = pg.attributes.color.needsUpdate = lg.attributes.position.needsUpdate = true;
+      lines.material.opacity = busy || speaking ? 0.38 : 0.2; lines.material.color.copy(tint);
       renderer.render(scene, cam);
     }
     three = { recolor, resize, step };
@@ -250,14 +281,14 @@ form.addEventListener("submit", async (e) => {
   input.value = ""; buzz(10); unlock(); if (synth) synth.cancel(); speakQ = "";
   add(text, "me"); setState("busy", "Thinking");
   const bubble = add("…", "jarvis");
-  let full = "";
+  let full = "", failed = false;
   try {
     const res = await api("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: text, conversation_id: convId }) });
     if (!(res.headers.get("content-type") || "").includes("ndjson")) {
       let msg = "Server error (" + res.status + "). Try again.";
       try { msg = (await res.json()).error || msg; } catch (x) { /* keep default */ }
-      bubble.textContent = msg;
+      bubble.textContent = msg; failed = true;
     } else {
       const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
       for (;;) {
@@ -268,7 +299,7 @@ form.addEventListener("submit", async (e) => {
           const ln = buf.slice(0, i); buf = buf.slice(i + 1); if (!ln) continue;
           const m = JSON.parse(ln);
           if (m.t) { full += m.t; bubble.textContent = full; log.scrollTop = log.scrollHeight; feedSpeech(m.t); }
-          if (m.error) bubble.textContent = full ? full + "\n\n[" + m.error + "]" : m.error;
+          if (m.error) { failed = true; bubble.textContent = full ? full + "\n\n[" + m.error + "]" : m.error; }
           if (m.done) { convId = m.conversation_id; if (!full) bubble.textContent = m.reply; }
         }
       }
@@ -276,9 +307,10 @@ form.addEventListener("submit", async (e) => {
     }
     loadList();
   } catch (err) {
+    failed = true;
     if (err.message !== "signed out") bubble.textContent = full || "Could not reach the server. Check your connection and try again.";
   }
-  settle();
+  if (failed) { setState("error", "Error"); setTimeout(() => { if (mode === "error") settle(); }, 2500); } else settle();
 });
 
 document.addEventListener("keydown", (e) => {
@@ -290,7 +322,7 @@ document.addEventListener("keydown", (e) => {
 (async function start() {
   let saved = "cyan";
   try { saved = localStorage.getItem("cyprus-theme") || "cyan"; } catch (e) { /* default */ }
-  paintVoice(); initThree(); applyTheme(saved); fit(); loop();
+  paintVoice(); initThree(); applyTheme(saved); setState("idle", "Ready"); fit(); loop();
   try {
     const res = await api("/api/status");
     if (res.ok && !(await res.json()).private_safe) {

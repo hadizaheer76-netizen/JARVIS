@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import uuid
 from collections import deque
@@ -212,6 +213,81 @@ def _sse(r):
                 continue
 
 
+_mcache = {"t": 0.0, "names": []}
+
+
+def gemini_models():
+    """Pick current, stable Gemini models by asking Google, fastest-first, so names never go stale."""
+    if _mcache["names"] and time.time() - _mcache["t"] < 3600:
+        return _mcache["names"]
+    names, fresh = [], time.time()
+    try:
+        r = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+            headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+            timeout=10,
+        )
+        r.raise_for_status()
+        skip = ("tts", "image", "live", "embedding", "robotics", "computer", "audio", "vision",
+                "learnlm", "aqa", "exp", "preview", "latest", "thinking", "gemma")
+        for m in r.json().get("models", []):
+            n = m.get("name", "").split("/")[-1]
+            if n.startswith("gemini") and "generateContent" in m.get("supportedGenerationMethods", []) \
+                    and not any(x in n for x in skip):
+                names.append(n)
+    except Exception:
+        app.logger.warning("listing gemini models failed")
+        fresh = time.time() - 3300  # retry sooner
+    def rank(n):
+        v = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+        return (1 if "lite" in n else 0, -(float(v.group(1)) if v else 0.0))
+    names.sort(key=rank)
+    pinned = os.environ.get("GEMINI_MODEL")
+    if pinned:
+        names.insert(0, pinned)
+    names = names or ["gemini-flash-latest"]
+    _mcache.update(t=fresh, names=names)
+    return names
+
+
+def gemini_stream(history):
+    last = None
+    for name in gemini_models()[:3]:
+        started = False
+        try:
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{name}:streamGenerateContent?alt=sse",
+                headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+                json={
+                    "systemInstruction": {"parts": [{"text": SYSTEM}]},
+                    "contents": [
+                        {"role": "user" if ro == "user" else "model", "parts": [{"text": t}]} for ro, t in history
+                    ],
+                    "generationConfig": {"maxOutputTokens": 1024},
+                },
+                stream=True,
+                timeout=(5, 20),
+            )
+            if r.status_code in (429, 500, 502, 503, 504):
+                last = BrainError(f"gemini error {r.status_code} on {name}")
+                continue
+            if r.status_code != 200:
+                _fail(r)
+            for ev in _sse(r):
+                for cand in ev.get("candidates", []):
+                    for p in (cand.get("content") or {}).get("parts", []):
+                        if p.get("text") and not p.get("thought"):
+                            started = True
+                            yield p["text"]
+            return
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if started:
+                raise
+            app.logger.warning("gemini %s slow or unreachable: %s", name, type(exc).__name__)
+            last = exc
+    raise last or BrainError("No Gemini model is available.")
+
+
 def think_stream(history):
     """Yield the reply in small pieces as the model writes it."""
     if PROVIDER == "claude":
@@ -239,26 +315,7 @@ def think_stream(history):
             if ev.get("type") == "content_block_delta" and d.get("type") == "text_delta":
                 yield d.get("text", "")
         return
-    r = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:streamGenerateContent?alt=sse",
-        headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
-        json={
-            "systemInstruction": {"parts": [{"text": SYSTEM}]},
-            "contents": [
-                {"role": "user" if ro == "user" else "model", "parts": [{"text": t}]} for ro, t in history
-            ],
-            "generationConfig": {"maxOutputTokens": 1024},
-        },
-        stream=True,
-        timeout=(5, 60),
-    )
-    if r.status_code != 200:
-        _fail(r)
-    for ev in _sse(r):
-        for cand in ev.get("candidates", []):
-            for p in (cand.get("content") or {}).get("parts", []):
-                if p.get("text") and not p.get("thought"):
-                    yield p["text"]
+    yield from gemini_stream(history)
 
 
 # ------------------------------------------------------------------- chat
@@ -415,3 +472,20 @@ def delete_conversation(cid):
         return jsonify(error="Memory is unavailable right now."), 503
     audit("admin", "delete_conversation", {"conversation": cid}, "ok")
     return "", 204
+
+
+@app.get("/api/brain-test")
+def brain_test():
+    """Open this address while signed in to see which model answers and how fast."""
+    if not logged_in():
+        return jsonify(error="Not signed in."), 401
+    out, t0 = {"provider": PROVIDER}, time.time()
+    if PROVIDER == "gemini":
+        out["models_tried_in_order"] = gemini_models()[:3]
+    try:
+        for piece in think_stream([("user", "Reply with the single word: OK")]):
+            out.update(ok=True, first_piece_ms=int((time.time() - t0) * 1000), reply=piece[:40])
+            break
+    except Exception as exc:
+        out.update(ok=False, error=str(exc)[:200] if isinstance(exc, BrainError) else type(exc).__name__)
+    return jsonify(out)
