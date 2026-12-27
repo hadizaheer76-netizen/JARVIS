@@ -216,8 +216,14 @@ def _sse(r):
 _mcache = {"t": 0.0, "names": []}
 
 
+FALLBACK_MODELS = [
+    "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash",
+    "gemini-flash-latest", "gemini-flash-lite-latest",
+]
+
+
 def gemini_models():
-    """Pick current, stable Gemini models by asking Google, fastest-first, so names never go stale."""
+    """Candidate models: your pinned one, then what Google lists, then proven older names."""
     if _mcache["names"] and time.time() - _mcache["t"] < 3600:
         return _mcache["names"]
     names, fresh = [], time.time()
@@ -238,22 +244,27 @@ def gemini_models():
     except Exception:
         app.logger.warning("listing gemini models failed")
         fresh = time.time() - 3300  # retry sooner
+
     def rank(n):
         v = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
         return (1 if "lite" in n else 0, -(float(v.group(1)) if v else 0.0))
+
     names.sort(key=rank)
+    ordered = []
     pinned = os.environ.get("GEMINI_MODEL")
-    if pinned:
-        names.insert(0, pinned)
-    names = names or ["gemini-flash-latest"]
-    _mcache.update(t=fresh, names=names)
-    return names
+    for n in ([pinned] if pinned else []) + names + FALLBACK_MODELS:
+        if n and n not in ordered:
+            ordered.append(n)
+    app.logger.info("gemini candidates: %s", ", ".join(ordered[:12]))
+    _mcache.update(t=fresh, names=ordered)
+    return ordered
 
 
 def gemini_stream(history):
-    last = None
-    queue, tried = list(gemini_models()[:3]), []
-    while queue and len(tried) < 4:
+    """Try models in turn. A 'not found' is instant, so skipping bad ones costs almost nothing."""
+    notes, tried = [], []
+    queue = list(gemini_models()[:12])
+    while queue and len(tried) < 10:
         name = queue.pop(0)
         if name in tried:
             continue
@@ -273,15 +284,12 @@ def gemini_stream(history):
                 stream=True,
                 timeout=(5, 20),
             )
-            if r.status_code == 404:
-                # Retired for new accounts: follow Google's own suggestion if it gives one.
-                hint = re.search(r"use models/([\w.\-]+)", r.text)
+            if r.status_code in (403, 404, 429, 500, 502, 503, 504):
+                app.logger.warning("gemini %s -> %s %s", name, r.status_code, r.text[:160].replace("\n", " "))
+                notes.append(f"{name}:{r.status_code}")
+                hint = re.search(r"use models/([\w.\-]+)", r.text) if r.status_code == 404 else None
                 if hint and hint.group(1) not in tried:
                     queue.insert(0, hint.group(1))
-                last = BrainError(f"gemini error 404 on {name}")
-                continue
-            if r.status_code in (429, 500, 502, 503, 504):
-                last = BrainError(f"gemini error {r.status_code} on {name}")
                 continue
             if r.status_code != 200:
                 _fail(r)
@@ -290,17 +298,18 @@ def gemini_stream(history):
                     for p in (cand.get("content") or {}).get("parts", []):
                         if p.get("text") and not p.get("thought"):
                             if not started:
-                                # remember the model that works so the next reply goes straight to it
                                 _mcache["names"] = [name] + [n for n in _mcache["names"] if n != name]
                             started = True
                             yield p["text"]
-            return
+            if started:
+                return
+            notes.append(f"{name}:empty")
         except (requests.Timeout, requests.ConnectionError) as exc:
             if started:
                 raise
             app.logger.warning("gemini %s slow or unreachable: %s", name, type(exc).__name__)
-            last = exc
-    raise last or BrainError("No Gemini model is available.")
+            notes.append(f"{name}:timeout")
+    raise BrainError("No Gemini model worked (" + ", ".join(notes) + ")")
 
 
 def think_stream(history):
@@ -502,5 +511,5 @@ def brain_test():
             out.update(ok=True, first_piece_ms=int((time.time() - t0) * 1000), reply=piece[:40])
             break
     except Exception as exc:
-        out.update(ok=False, error=str(exc)[:200] if isinstance(exc, BrainError) else type(exc).__name__)
+        out.update(ok=False, error=str(exc)[:400] if isinstance(exc, BrainError) else type(exc).__name__)
     return jsonify(out)
