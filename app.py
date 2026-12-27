@@ -216,17 +216,38 @@ def _sse(r):
 _mcache = {"t": 0.0, "names": []}
 
 
-FALLBACK_MODELS = [
-    "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash",
-    "gemini-flash-latest", "gemini-flash-lite-latest",
+PREFERRED_MODELS = [
+    "gemini-2.5-flash-lite", "gemini-2.0-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash",
 ]
+_bad = {}  # model name -> time until we skip it (404, quota, overloaded, or hanging)
+
+
+def saved_model():
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'gemini_model'").fetchone()
+        return row[0] if row and isinstance(row[0], str) else None
+    except Exception:
+        return None
+
+
+def save_model(name):
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('gemini_model', %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                (Jsonb(name),),
+            )
+    except Exception:
+        app.logger.warning("could not save the working model")
 
 
 def gemini_models():
-    """Candidate models: your pinned one, then what Google lists, then proven older names."""
+    """Order: your pinned model, the last one that worked, fast stable ones, then whatever Google lists."""
     if _mcache["names"] and time.time() - _mcache["t"] < 3600:
         return _mcache["names"]
-    names, fresh = [], time.time()
+    found, fresh = [], time.time()
     try:
         r = requests.get(
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
@@ -240,19 +261,19 @@ def gemini_models():
             n = m.get("name", "").split("/")[-1]
             if n.startswith("gemini") and "generateContent" in m.get("supportedGenerationMethods", []) \
                     and not any(x in n for x in skip):
-                names.append(n)
+                found.append(n)
     except Exception:
         app.logger.warning("listing gemini models failed")
         fresh = time.time() - 3300  # retry sooner
 
     def rank(n):
         v = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
-        return (1 if "lite" in n else 0, -(float(v.group(1)) if v else 0.0))
+        return (0 if "lite" in n else 1, -(float(v.group(1)) if v else 0.0))
 
-    names.sort(key=rank)
-    ordered = []
+    found.sort(key=rank)
     pinned = os.environ.get("GEMINI_MODEL")
-    for n in ([pinned] if pinned else []) + names + FALLBACK_MODELS:
+    ordered = []
+    for n in ([pinned] if pinned else []) + [saved_model()] + PREFERRED_MODELS + found + ["gemini-flash-latest"]:
         if n and n not in ordered:
             ordered.append(n)
     app.logger.info("gemini candidates: %s", ", ".join(ordered[:12]))
@@ -261,12 +282,13 @@ def gemini_models():
 
 
 def gemini_stream(history):
-    """Try models in turn. A 'not found' is instant, so skipping bad ones costs almost nothing."""
+    """Try models in turn, skip dead ones quickly, remember what works, and never wait more than ~35s."""
     notes, tried = [], []
-    queue = list(gemini_models()[:12])
-    while queue and len(tried) < 10:
+    deadline = time.time() + 35
+    queue = list(gemini_models()[:14])
+    while queue and len(tried) < 12 and time.time() < deadline:
         name = queue.pop(0)
-        if name in tried:
+        if name in tried or _bad.get(name, 0) > time.time():
             continue
         tried.append(name)
         started = False
@@ -282,11 +304,12 @@ def gemini_stream(history):
                     "generationConfig": {"maxOutputTokens": 1024},
                 },
                 stream=True,
-                timeout=(5, 20),
+                timeout=(5, 10),
             )
             if r.status_code in (403, 404, 429, 500, 502, 503, 504):
                 app.logger.warning("gemini %s -> %s %s", name, r.status_code, r.text[:160].replace("\n", " "))
                 notes.append(f"{name}:{r.status_code}")
+                _bad[name] = time.time() + (3600 if r.status_code in (403, 404) else 300)
                 hint = re.search(r"use models/([\w.\-]+)", r.text) if r.status_code == 404 else None
                 if hint and hint.group(1) not in tried:
                     queue.insert(0, hint.group(1))
@@ -298,7 +321,10 @@ def gemini_stream(history):
                     for p in (cand.get("content") or {}).get("parts", []):
                         if p.get("text") and not p.get("thought"):
                             if not started:
+                                was_first = _mcache["names"][:1] == [name]
                                 _mcache["names"] = [name] + [n for n in _mcache["names"] if n != name]
+                                if not was_first:
+                                    save_model(name)
                             started = True
                             yield p["text"]
             if started:
@@ -309,7 +335,8 @@ def gemini_stream(history):
                 raise
             app.logger.warning("gemini %s slow or unreachable: %s", name, type(exc).__name__)
             notes.append(f"{name}:timeout")
-    raise BrainError("No Gemini model worked (" + ", ".join(notes) + ")")
+            _bad[name] = time.time() + 300
+    raise BrainError("No Gemini model answered in time (" + ", ".join(notes) + ")")
 
 
 def think_stream(history):

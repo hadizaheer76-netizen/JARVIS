@@ -13,26 +13,38 @@
   <button id="menu" class="quiet" type="button" aria-label="Chat history" aria-expanded="false" aria-controls="side">Chats</button>
   <h1>Cyprus</h1>
   <span id="state" class="state">Ready</span>
-  <select id="theme" aria-label="Theme">
-    <option value="cyan">Cyan</option>
-    <option value="ember">Ember</option>
-    <option value="ice">Ice</option>
-    <option value="violet">Violet</option>
-  </select>
-  <button id="voice" class="quiet" type="button" aria-pressed="true">Voice: On</button>
-  <button id="motion" class="quiet" type="button" aria-pressed="false">Pause motion</button>
-  <form method="post" action="/logout"><button class="quiet" type="submit">Sign out</button></form>
+  <button id="gear" class="quiet" type="button" aria-label="Settings" aria-expanded="false" aria-controls="settings">Settings</button>
+  <div id="settings" class="panel" hidden>
+    <label class="row">Theme
+      <select id="theme" aria-label="Theme">
+        <option value="cyan">Cyan</option><option value="ember">Ember</option>
+        <option value="ice">Ice</option><option value="violet">Violet</option>
+      </select>
+    </label>
+    <button id="voice" class="quiet" type="button" aria-pressed="true">Voice: On</button>
+    <button id="motion" class="quiet" type="button" aria-pressed="false">Pause motion</button>
+    <form method="post" action="/logout"><button class="quiet" type="submit">Sign out</button></form>
+  </div>
 </header>
 <div class="shell">
+  <div id="scrim" class="scrim" hidden></div>
   <nav id="side" aria-label="Chat history">
     <button id="new" class="cut" type="button">+ New chat</button>
     <ul id="list"></ul>
   </nav>
-  <section class="stage">
-    <canvas id="core" aria-hidden="true"></canvas>
-    <div id="chips" class="chips" aria-hidden="true"><span data-m="idle">Idle</span><span data-m="listening">Listening</span><span data-m="busy">Working</span><span data-m="speaking">Speaking</span><span data-m="error">Error</span></div>
+  <section id="stage" class="stage">
+    <div class="hero">
+      <canvas id="core" aria-hidden="true"></canvas>
+      <div id="chips" class="chips" aria-hidden="true"><span data-m="idle">Idle</span><span data-m="listening">Listening</span><span data-m="busy">Working</span><span data-m="speaking">Speaking</span><span data-m="error">Error</span></div>
+    </div>
     <p id="banner" class="banner" hidden></p>
-    <main id="log" aria-live="polite"><p class="empty">Ask Cyprus anything.</p></main>
+    <div class="feed">
+      <main id="log" aria-live="polite" tabindex="0"><p class="empty">Ask Cyprus anything.</p></main>
+      <div class="jump">
+        <button id="toTop" class="orb" type="button" aria-label="Scroll to top" hidden>&#8593;</button>
+        <button id="toLatest" class="orb" type="button" aria-label="Jump to latest message" hidden>&#8595;</button>
+      </div>
+    </div>
     <form id="composer" class="panel">
       <input id="msg" type="text" placeholder="Message Cyprus  (press / to focus)" autocomplete="off" maxlength="4000" required>
       <button id="mic" class="cut" type="button" aria-pressed="false" aria-label="Speak">Mic</button>
